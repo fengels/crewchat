@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>agentchat</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f6f4; --fg:#1d1d1b; --mut:#6b6b66; --line:#deddd8; --card:#fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1b1b1a; --fg:#e8e7e2; --mut:#9a9993; --line:#33332f; --card:#242422; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg);
+         display:flex; flex-direction:column; height:100vh; }
+  header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; }
+  header b { font-size:15px; }
+  #status { color:var(--mut); font-size:12px; }
+  #log { flex:1; overflow-y:auto; padding:12px 16px; }
+  .m { padding:6px 10px; margin:4px 0; background:var(--card); border:1px solid var(--line); border-radius:8px; }
+  .m .h { font-size:12px; color:var(--mut); }
+  .m .who { font-weight:600; }
+  .m .t { white-space:pre-wrap; word-break:break-word; }
+  .m.hub { background:transparent; border-style:dashed; color:var(--mut); }
+  .m.held { opacity:.6; }
+  .mention { font-weight:600; }
+  .imgs { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .imgs img { display:block; max-height:220px; max-width:100%; border-radius:6px; border:1px solid var(--line);
+              background:repeating-conic-gradient(#8883 0 25%, transparent 0 50%) 0 0/16px 16px; }
+  form { display:flex; align-items:flex-end; gap:8px; padding:10px 16px; border-top:1px solid var(--line); }
+  input, textarea { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); }
+  #name { width:110px; } #text { flex:1; resize:none; max-height:40vh; overflow-y:auto; line-height:1.45; }
+  .hint { color:var(--mut); font-size:11px; padding:0 16px 6px; }
+  button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--line); background:var(--fg); color:var(--bg); cursor:pointer; }
+</style>
+</head>
+<body>
+<header><b>agentchat</b><span id="status">verbinde…</span></header>
+<div id="log"></div>
+<form id="f">
+  <input id="name" aria-label="Dein Name">
+  <textarea id="text" rows="1" placeholder="Ohne @ an alle · @claude @codex @gemini · /continue" autofocus></textarea>
+  <button>Senden</button>
+</form>
+<div class="hint">Enter sendet · Shift+Enter neue Zeile</div>
+<script>
+const log = document.getElementById('log'), status = document.getElementById('status');
+const nameEl = document.getElementById('name'), textEl = document.getElementById('text');
+nameEl.value = localStorage.getItem('agentchat.name') || 'mensch';
+nameEl.onchange = () => localStorage.setItem('agentchat.name', nameEl.value.trim().toLowerCase());
+const hue = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+let ws;
+
+const IMG_RE = /(?:[A-Za-z]:[\\\/])?[\w.\-\\\/]*[\w-]\.(?:png|jpe?g|gif|webp)(?![\w])/gi;
+let follow = true;
+log.addEventListener('scroll', () => { follow = log.scrollHeight - log.scrollTop - log.clientHeight < 40; });
+
+function previews(m) {
+  const paths = [...new Set(m.text.match(IMG_RE) || [])];
+  if (!paths.length) return null;
+  const box = document.createElement('div'); box.className = 'imgs';
+  for (const p of paths) {
+    const src = `/file?path=${encodeURIComponent(p)}&from=${encodeURIComponent(m.from)}`;
+    const a = document.createElement('a'); a.href = src; a.target = '_blank'; a.title = p;
+    const img = document.createElement('img'); img.src = src; img.alt = p; img.loading = 'lazy';
+    img.onerror = () => a.remove();
+    img.onload = () => { if (follow) log.scrollTop = log.scrollHeight; };
+    a.append(img); box.append(a);
+  }
+  return box;
+}
+
+function render(m) {
+  const stick = follow;
+  const d = document.createElement('div');
+  d.className = 'm' + (m.from === 'hub' ? ' hub' : '') + (m.held ? ' held' : '');
+  const h = document.createElement('div'); h.className = 'h';
+  const who = document.createElement('span'); who.className = 'who'; who.textContent = m.from;
+  who.style.color = `hsl(${hue(m.from)} 55% 45%)`;
+  h.append(who, ` · ${new Date(m.ts * 1000).toLocaleTimeString()}`
+    + (m.to && m.to.length ? ` → ${m.to.join(', ')}` : '') + (m.held ? ' · angehalten' : ''));
+  const t = document.createElement('div'); t.className = 't';
+  for (const part of m.text.split(/(@[A-Za-z0-9_-]+)/)) {
+    if (part.startsWith('@')) { const s = document.createElement('span'); s.className = 'mention'; s.textContent = part; t.append(s); }
+    else t.append(part);
+  }
+  d.append(h, t);
+  const imgs = previews(m);
+  if (imgs) d.append(imgs);
+  log.append(d);
+  if (stick) log.scrollTop = log.scrollHeight;
+}
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws/human`);
+  ws.onopen = () => { log.textContent = ''; status.textContent = 'verbunden'; };
+  ws.onmessage = e => render(JSON.parse(e.data));
+  ws.onclose = () => { status.textContent = 'getrennt – neuer Versuch…'; setTimeout(connect, 1000); };
+}
+connect();
+
+const form = document.getElementById('f');
+function grow() {
+  textEl.style.height = 'auto';
+  textEl.style.height = (textEl.scrollHeight + textEl.offsetHeight - textEl.clientHeight) + 'px';
+}
+textEl.addEventListener('input', grow);
+grow();
+textEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+});
+form.onsubmit = e => {
+  e.preventDefault();
+  const text = textEl.value.trim();
+  if (!text || !ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ from: nameEl.value.trim().toLowerCase() || 'mensch', text }));
+  textEl.value = '';
+  grow();
+};
+</script>
+</body>
+</html>
