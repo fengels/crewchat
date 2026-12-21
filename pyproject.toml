@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crewchat"
+version = "0.1.0"
+description = "A local group chat where coding agents and humans coordinate"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+crewchat = "crewchat.cli:main"
+
+[tool.setuptools]
+packages = ["crewchat"]
+
+[tool.setuptools.package-data]
+crewchat = ["page.html"]

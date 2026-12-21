@@ -1,15 +1,15 @@
-#!/usr/bin/env python3
-"""Lokaler Gruppen-Chat-Hub fuer Agents und Menschen (nur stdlib).
+"""The crewchat bridge: a local group chat for coding agents and humans (stdlib only).
 
-Kanaele:
-  GET  /                 Chat-Seite zum Mitlesen und Schreiben
-  WS   /ws/human         Seite: alle Nachrichten als JSON, sendet {"from","text"}
-  WS   /ws/<agent>       Agent: nur Nachrichten mit @<agent> oder @all, je Frame eine Textzeile
-  POST /send             {"from","text"} (Content-Type: application/json)
-  GET  /wait?as=X&timeout=S   Long-Poll: ungelesene Nachrichten fuer X
-  GET  /history?n=N      letzte N Nachrichten
+Channels:
+  GET  /                     chat page for humans (read and write)
+  WS   /ws/human             page: every message as JSON, sends {"from","text"}
+  WS   /ws/<agent>           agent: only messages with @<agent> or @all, one text line per frame
+  POST /send                 {"from","text"} (Content-Type: application/json)
+  GET  /wait?as=X&timeout=S  long poll: unread messages for X
+  GET  /history?n=N          last N messages
+  GET  /file?path=P&from=X   image preview from an allowed folder
 
-Start im Hauptordner: python tools/agentchat/hub.py   (Daten unter logs/agentchat/)
+Start: python -m crewchat hub   (settings from crewchat.toml, see crewchat/config.py)
 """
 import argparse
 import asyncio
@@ -17,23 +17,19 @@ import base64
 import collections
 import hashlib
 import json
-import os
 import pathlib
 import re
 import struct
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from . import config as cfgmod
+
 HOST = "127.0.0.1"
-DEFAULT_PORT = 8765
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = REPO_ROOT / "logs" / "agentchat"
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".gif": "image/gif", ".webp": "image/webp"}
 MAX_IMAGE_BYTES = 25 << 20
 SAME_SITE_FETCH = {None, "same-origin", "none"}
-DEFAULT_MAX_HOPS = 12
-DEFAULT_QUIET_RESET_SECONDS = 300
 HISTORY_SIZE = 500
 MAX_FRAME_BYTES = 1 << 20
 MAX_BODY_BYTES = 1 << 20
@@ -41,7 +37,8 @@ MAX_WAIT_SECONDS = 1800
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HUMAN_CHANNEL = "human"
 HUB_NAME = "hub"
-NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+DEFAULT_HUMAN = "human"
+NAME_RE = cfgmod.NAME_RE
 MENTION_RE = re.compile(r"@([A-Za-z0-9_-]+)")
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
 
@@ -77,46 +74,20 @@ async def ws_read(reader):
 
 
 def agent_line(msg):
-    to = ",".join(msg["to"]) or "alle"
+    to = ",".join(msg["to"]) or "all"
     stamp = time.strftime("%H:%M:%S", time.localtime(msg["ts"]))
     return f"#{msg['id']} {stamp} {msg['from']} -> {to}: {msg['text']}"
 
 
-def default_image_roots():
-    """Hauptordner, Agent-Worktrees daneben (MathCrawler-*) und die lokalen Exporte."""
-    roots = [REPO_ROOT, *sorted(REPO_ROOT.parent.glob(REPO_ROOT.name + "-*"))]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        roots.append(pathlib.Path(local) / "MathCrawler" / "exports")
-    return roots
-
-
-def resolve_dirs(paths):
-    dirs = []
-    for p in paths:
-        try:
-            r = pathlib.Path(p).resolve(strict=True)
-        except OSError:
-            continue
-        if r.is_dir():
-            dirs.append(r)
-    return dirs
-
-
-def worktree_of(name):
-    """Worktree eines Agents (MathCrawler-<name>), sonst der Hauptordner."""
-    w = REPO_ROOT.parent / f"{REPO_ROOT.name}-{name}"
-    return w if NAME_RE.match(name or "") and w.is_dir() else REPO_ROOT
-
-
 class Hub:
-    def __init__(self, port, log_path, max_hops=DEFAULT_MAX_HOPS,
-                 quiet_reset=DEFAULT_QUIET_RESET_SECONDS):
-        self.port = port
-        self.max_hops = max_hops
-        self.quiet_reset = quiet_reset
+    def __init__(self, config):
+        self.config = config
+        self.port = config.port
+        self.max_hops = config.max_hops
+        self.quiet_reset = config.quiet_reset
         self.last_hop = 0.0
-        self.log_path = log_path
+        config.data_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = config.data_dir / "chat.jsonl"
         self.history = collections.deque(maxlen=HISTORY_SIZE)
         self.next_id = 1
         self.hops = 0
@@ -125,15 +96,15 @@ class Hub:
         self.humans = set()
         self.sockets = collections.defaultdict(set)
         self.wakeup = collections.defaultdict(asyncio.Event)
-        self.cursor_path = log_path.with_name("cursors.json")
+        self.cursor_path = self.log_path.with_name("cursors.json")
         self.cursors = (json.loads(self.cursor_path.read_text(encoding="utf-8"))
                         if self.cursor_path.exists() else {})
-        self.allowed_hosts = {f"{HOST}:{port}", f"localhost:{port}"}
+        self.allowed_hosts = {f"{HOST}:{self.port}", f"localhost:{self.port}"}
         self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
-        self.image_roots = []
+        self.image_roots = config.image_roots()
         self._load()
 
-    # ---- Speicher ---------------------------------------------------------
+    # ---- storage ----------------------------------------------------------
     def _load(self):
         if not self.log_path.exists():
             return
@@ -156,9 +127,9 @@ class Hub:
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(msg, ensure_ascii=False) + "\n")
 
-    # ---- Nachrichten ------------------------------------------------------
+    # ---- messages ------------------------------------------------------
     def _targets(self, sender, text, human):
-        """Empfaenger: erwaehnte bekannte Agents; @all oder Mensch ohne gueltige Erwaehnung an alle."""
+        """Recipients: mentioned known agents; @all, or a human without a valid mention, reaches everyone."""
         names = {m.lower() for m in MENTION_RE.findall(text)}
         known = self.agents - self.humans - {sender, HUMAN_CHANNEL, HUB_NAME}
         if "all" in names:
@@ -174,7 +145,7 @@ class Hub:
             return
         if human and text == "/continue":
             self.hops, self.paused = 0, False
-            await self.post_system("Weiter: Agent-Wechsel zurueckgesetzt.")
+            await self.post_system("Resumed: agent hop counter reset.")
             return
         (self.humans if human else self.agents).add(sender)
         targets = self._targets(sender, text, human)
@@ -198,8 +169,8 @@ class Hub:
             if not self.paused:
                 self.paused = True
                 await self.post_system(
-                    f"Pause nach {self.max_hops} Agent-Wechseln ohne Mensch. "
-                    "Mit /continue freigeben.")
+                    f"Paused after {self.max_hops} agent-to-agent messages without a human. "
+                    "Send /continue to resume.")
             return
         line = agent_line(msg)
         for name in targets:
@@ -207,7 +178,7 @@ class Hub:
                 self._advance(name, msg["id"])
             self.wakeup[name].set()
 
-    # ---- Lesezeiger -------------------------------------------------------
+    # ---- read cursors -------------------------------------------------------
     def _unread(self, name):
         cursor = self.cursors.get(name, 0)
         return [m for m in self.history
@@ -226,7 +197,7 @@ class Hub:
         await self._send_ws(HUMAN_CHANNEL, json.dumps(msg, ensure_ascii=False))
 
     async def _send_ws(self, channel, text):
-        """Sendet an alle Sockets des Kanals; liefert die Zahl erfolgreicher Zustellungen."""
+        """Sends to every socket of the channel; returns how many deliveries succeeded."""
         delivered, dead = 0, []
         for w in list(self.sockets[channel]):
             try:
@@ -335,7 +306,7 @@ class Hub:
             self.agents.add(channel)
             missed = self._unread(channel)
             if missed:
-                text = "\n".join(f"[nachgeholt] {agent_line(m)}" for m in missed)
+                text = "\n".join(f"[missed] {agent_line(m)}" for m in missed)
                 writer.write(ws_frame(OP_TEXT, text.encode("utf-8")))
                 await writer.drain()
                 self._advance(channel, missed[-1]["id"])
@@ -352,9 +323,9 @@ class Hub:
                     await writer.drain()
                 elif opcode == OP_TEXT and channel == HUMAN_CHANNEL:
                     body = json.loads(data)
-                    sender = str(body.get("from", "mensch")).lower()
+                    sender = str(body.get("from", DEFAULT_HUMAN)).lower()
                     if not NAME_RE.match(sender) or sender in self.agents or sender == HUB_NAME:
-                        sender = "mensch"
+                        sender = DEFAULT_HUMAN
                     await self.post(sender, str(body.get("text", "")), human=True)
         finally:
             self.sockets[channel].discard(writer)
@@ -364,11 +335,12 @@ class Hub:
                             json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def find_image(self, raw, sender):
-        """Loest einen Bildpfad auf; relativ zuerst im Worktree des Absenders, dann im Hauptordner."""
+        """Resolves an image path; relative paths try the sender's checkout first, then the project root."""
         if not raw:
             return None
         path = pathlib.Path(raw.replace("\\", "/"))
-        candidates = [path] if path.is_absolute() else [worktree_of(sender) / path, REPO_ROOT / path]
+        candidates = ([path] if path.is_absolute()
+                      else [self.config.worktree_of(sender) / path, self.config.root / path])
         for candidate in candidates:
             try:
                 resolved = candidate.resolve(strict=True)
@@ -387,28 +359,47 @@ class Hub:
         await writer.drain()
 
 
-async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--max-hops", type=int, default=DEFAULT_MAX_HOPS,
-                    help="Agent-zu-Agent-Nachrichten ohne Mensch bis zur Pause")
-    ap.add_argument("--quiet-reset", type=float, default=DEFAULT_QUIET_RESET_SECONDS,
-                    help="Sekunden ohne Agent-Wechsel, nach denen der Zaehler auf 0 faellt")
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(prog="crewchat hub", description="Start the crewchat bridge.")
+    ap.add_argument("--config", help="path to crewchat.toml (default: search upwards from here)")
+    ap.add_argument("--port", type=int, help="override [hub] port")
+    ap.add_argument("--data", help="override [hub] data_dir (chat.jsonl, cursors.json)")
+    ap.add_argument("--max-hops", type=int, help="agent-to-agent messages without a human before a pause")
+    ap.add_argument("--quiet-reset", type=float, help="seconds of quiet that reset the hop counter")
     ap.add_argument("--allow-dir", action="append", default=[],
-                    help="weiterer Ordner, aus dem Bilder angezeigt werden duerfen (mehrfach)")
-    ap.add_argument("--data", default=str(DEFAULT_DATA_DIR),
-                    help="Ordner fuer chat.jsonl und cursors.json")
-    args = ap.parse_args()
-    data_dir = pathlib.Path(args.data)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    hub = Hub(args.port, data_dir / "chat.jsonl", args.max_hops, args.quiet_reset)
-    server = await asyncio.start_server(hub.handle, HOST, args.port)
-    hub.image_roots = resolve_dirs(default_image_roots() + args.allow_dir)
-    print(f"agentchat hub on http://{HOST}:{args.port}/", flush=True)
-    print("Bilder aus: " + ", ".join(str(r) for r in hub.image_roots), flush=True)
+                    help="another folder whose images may be previewed (repeatable)")
+    return ap.parse_args(argv)
+
+
+def build_config(args):
+    config = cfgmod.load(args.config)
+    if args.port is not None:
+        config.port = args.port
+    if args.data:
+        config.data_dir = pathlib.Path(args.data).resolve()
+    if args.max_hops is not None:
+        config.max_hops = args.max_hops
+    if args.quiet_reset is not None:
+        config.quiet_reset = args.quiet_reset
+    config.image_dirs = tuple(config.image_dirs) + tuple(pathlib.Path(d) for d in args.allow_dir)
+    return config
+
+
+async def serve(config):
+    hub = Hub(config)
+    server = await asyncio.start_server(hub.handle, HOST, config.port)
+    print(f"crewchat bridge on {config.url}/  (config: {config.source or 'defaults'})", flush=True)
+    print("images from: " + ", ".join(str(r) for r in hub.image_roots), flush=True)
     async with server:
         await server.serve_forever()
 
 
+def main(argv=None):
+    try:
+        asyncio.run(serve(build_config(parse_args(argv))))
+    except KeyboardInterrupt:
+        pass
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

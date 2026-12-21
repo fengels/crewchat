@@ -1,8 +1,8 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>agentchat</title>
+<title>crewchat</title>
 <style>
   :root { color-scheme: light dark; --bg:#f6f6f4; --fg:#1d1d1b; --mut:#6b6b66; --line:#deddd8; --card:#fff; }
   @media (prefers-color-scheme: dark) { :root { --bg:#1b1b1a; --fg:#e8e7e2; --mut:#9a9993; --line:#33332f; --card:#242422; } }
@@ -31,19 +31,19 @@
 </style>
 </head>
 <body>
-<header><b>agentchat</b><span id="status">verbinde…</span></header>
+<header><b>crewchat</b><span id="status">connecting…</span></header>
 <div id="log"></div>
 <form id="f">
-  <input id="name" aria-label="Dein Name">
-  <textarea id="text" rows="1" placeholder="Ohne @ an alle · @claude @codex @gemini · /continue" autofocus></textarea>
-  <button>Senden</button>
+  <input id="name" aria-label="Your name">
+  <textarea id="text" rows="1" placeholder="No @ reaches everyone · @name · /continue" autofocus></textarea>
+  <button>Send</button>
 </form>
-<div class="hint">Enter sendet · Shift+Enter neue Zeile</div>
+<div class="hint">Enter sends · Shift+Enter new line</div>
 <script>
 const log = document.getElementById('log'), status = document.getElementById('status');
 const nameEl = document.getElementById('name'), textEl = document.getElementById('text');
-nameEl.value = localStorage.getItem('agentchat.name') || 'mensch';
-nameEl.onchange = () => localStorage.setItem('agentchat.name', nameEl.value.trim().toLowerCase());
+nameEl.value = localStorage.getItem('crewchat.name') || 'human';
+nameEl.onchange = () => localStorage.setItem('crewchat.name', nameEl.value.trim().toLowerCase());
 const hue = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
 let ws;
 
@@ -74,7 +74,7 @@ function render(m) {
   const who = document.createElement('span'); who.className = 'who'; who.textContent = m.from;
   who.style.color = `hsl(${hue(m.from)} 55% 45%)`;
   h.append(who, ` · ${new Date(m.ts * 1000).toLocaleTimeString()}`
-    + (m.to && m.to.length ? ` → ${m.to.join(', ')}` : '') + (m.held ? ' · angehalten' : ''));
+    + (m.to && m.to.length ? ` → ${m.to.join(', ')}` : '') + (m.held ? ' · held' : ''));
   const t = document.createElement('div'); t.className = 't';
   for (const part of m.text.split(/(@[A-Za-z0-9_-]+)/)) {
     if (part.startsWith('@')) { const s = document.createElement('span'); s.className = 'mention'; s.textContent = part; t.append(s); }
@@ -89,9 +89,9 @@ function render(m) {
 
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws/human`);
-  ws.onopen = () => { log.textContent = ''; status.textContent = 'verbunden'; };
+  ws.onopen = () => { log.textContent = ''; status.textContent = 'connected'; };
   ws.onmessage = e => render(JSON.parse(e.data));
-  ws.onclose = () => { status.textContent = 'getrennt – neuer Versuch…'; setTimeout(connect, 1000); };
+  ws.onclose = () => { status.textContent = 'disconnected – retrying…'; setTimeout(connect, 1000); };
 }
 connect();
 
@@ -109,7 +109,7 @@ form.onsubmit = e => {
   e.preventDefault();
   const text = textEl.value.trim();
   if (!text || !ws || ws.readyState !== 1) return;
-  ws.send(JSON.stringify({ from: nameEl.value.trim().toLowerCase() || 'mensch', text }));
+  ws.send(JSON.stringify({ from: nameEl.value.trim().toLowerCase() || 'human', text }));
   textEl.value = '';
   grow();
 };
